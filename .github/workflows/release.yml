@@ -32,7 +32,8 @@ jobs:
 
       - name: Verify and test
         run: |
-          lyn verify src/
+          for f in src/*.lyn; do lyn verify "$f"; done
+          lyn verify examples/workspace_mcp/src/main.lyn
           lyn test src/ --asan
           mkdir -p build
           lyn build examples/workspace_mcp/src/main.lyn -o build/workspace_mcp --release

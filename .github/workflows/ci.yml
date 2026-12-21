@@ -40,7 +40,10 @@ jobs:
           lyn version
 
       - name: Verify source
-        run: lyn verify src/
+        run: |
+          set -e
+          for f in src/*.lyn; do lyn verify "$f"; done
+          lyn verify examples/workspace_mcp/src/main.lyn
 
       - name: Run inline tests under AddressSanitizer
         run: lyn test src/ --asan
