@@ -25,7 +25,9 @@ jobs:
           tar -xzf /tmp/lyn-dist/lyn-linux-x86_64.tar.gz -C /tmp/lyn-dist
           sudo mkdir -p /usr/local/share/lyn
           sudo cp /tmp/lyn-dist/lyn-linux-x86_64/bin/lyn /usr/local/bin/lyn
-          sudo cp -R /tmp/lyn-dist/lyn-linux-x86_64/share/lyn/. /usr/local/share/lyn/
+          sudo cp -R /tmp/lyn-dist/lyn-linux-x86_64/runtime /usr/local/share/lyn/
+          sudo cp -R /tmp/lyn-dist/lyn-linux-x86_64/std /usr/local/share/lyn/
+          sudo cp /tmp/lyn-dist/lyn-linux-x86_64/SPEC.md /usr/local/share/lyn/
           lyn doctor
 
       - name: Verify and test
