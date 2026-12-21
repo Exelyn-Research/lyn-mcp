@@ -1,0 +1,275 @@
+// MCP JSON-RPC 2.0 protocol primitives.
+// Copyright 2026 Exelyn-Research. Apache-2.0.
+
+import std.json
+
+const JSONRPC_VERSION: str = "2.0"
+const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+const SERVER_NAME: str = "lyn_mcp"
+const SERVER_VERSION: str = "0.1.0"
+
+const ERR_PARSE: int = -32700
+const ERR_INVALID_REQUEST: int = -32600
+const ERR_METHOD_NOT_FOUND: int = -32601
+const ERR_INVALID_PARAMS: int = -32602
+const ERR_INTERNAL: int = -32603
+
+fn is_space(c: str) -> bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+fn string_end(s: str, start: int) -> int {
+    let mut i = start + 1
+    let mut escaped = false
+    while i < s.len() {
+        let c = s.char_at(i)
+        if escaped {
+            escaped = false
+        } else if c == "\\" {
+            escaped = true
+        } else if c == "\"" {
+            return i
+        }
+        i += 1
+    }
+    return s.len()
+}
+
+fn skip_space(s: str, start: int) -> int {
+    let mut i = start
+    while i < s.len() && is_space(s.char_at(i)) {
+        i += 1
+    }
+    return i
+}
+
+fn value_end(s: str, start: int) -> int {
+    let n = s.len()
+    if start >= n {
+        return start
+    }
+    let c = s.char_at(start)
+    if c == "\"" {
+        return string_end(s, start) + 1
+    }
+    if c == r#"{"# || c == "[" {
+        let mut depth = 0
+        let mut i = start
+        while i < n {
+            let x = s.char_at(i)
+            if x == "\"" {
+                i = string_end(s, i) + 1
+                continue
+            }
+            if x == r#"{"# || x == "[" {
+                depth += 1
+            } else if x == r#"}"# || x == "]" {
+                depth -= 1
+                if depth == 0 {
+                    return i + 1
+                }
+            }
+            i += 1
+        }
+        return n
+    }
+    let mut i = start
+    while i < n {
+        let x = s.char_at(i)
+        if x == "," || x == r#"}"# || x == "]" {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+// Extracts a raw JSON value without normalising its type. JSON-RPC ids must
+// round-trip exactly (1 stays 1, "1" stays "1").
+fn raw_field(s: str, key: str, wanted_depth: int) -> str {
+    let mut i = 0
+    let mut depth = 0
+    let mut in_string = false
+    let mut escaped = false
+    while i < s.len() {
+        let c = s.char_at(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == "\\" {
+                escaped = true
+            } else if c == "\"" {
+                in_string = false
+            }
+            i += 1
+            continue
+        }
+        if c == "\"" {
+            let end = string_end(s, i)
+            if depth == wanted_depth {
+                let field = s.slice(i + 1, end)
+                let after = skip_space(s, end + 1)
+                if field == key && after < s.len() && s.char_at(after) == ":" {
+                    let start = skip_space(s, after + 1)
+                    return s.slice(start, value_end(s, start)).trim()
+                }
+            }
+            i = end + 1
+            continue
+        }
+        if c == r#"{"# || c == "[" {
+            depth += 1
+        } else if c == r#"}"# || c == "]" {
+            depth -= 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn request_id(text: str) -> str
+    ensures result.len() >= 0
+{
+    return raw_field(text, "id", 1)
+}
+
+fn notification(text: str) -> bool {
+    return raw_field(text, "id", 1).len() == 0
+}
+
+fn response_envelope(id: str, body: str) -> str
+    requires id.len() > 0
+    ensures result.len() > 0
+{
+    return r#"{"jsonrpc":"2.0","id":"# + id + r#","# + body + r#"}"#
+}
+
+fn result_response(id: str, value: Json) -> str
+    requires id.len() > 0
+    ensures result.len() > 0
+{
+    return response_envelope(id, r#""result":"# + json.encode(value))
+}
+
+fn error_body(code: int, message: str) -> Json
+    ensures json.get(result, "code").is_some()
+{
+    let err = json.object()
+    json.set_int(err, "code", code)
+    json.set_str(err, "message", message)
+    return err
+}
+
+fn error_response(id: str, code: int, message: str) -> str
+    requires id.len() > 0
+    ensures result.len() > 0
+{
+    return response_envelope(id, r#""error":"# + json.encode(error_body(code, message)))
+}
+
+fn parse_error(message: str) -> str
+    ensures result.len() > 0
+{
+    return error_response("null", ERR_PARSE, message)
+}
+
+fn invalid_request(id: str, message: str) -> str
+    ensures result.len() > 0
+{
+    return error_response(id, ERR_INVALID_REQUEST, message)
+}
+
+fn method_not_found(id: str, method: str) -> str
+    requires id.len() > 0
+    ensures result.len() > 0
+{
+    return error_response(id, ERR_METHOD_NOT_FOUND, "Method not found: " + method)
+}
+
+fn invalid_params(id: str, message: str) -> str
+    requires id.len() > 0
+    ensures result.len() > 0
+{
+    return error_response(id, ERR_INVALID_PARAMS, message)
+}
+
+fn internal_error(id: str, message: str) -> str
+    requires id.len() > 0
+    ensures result.len() > 0
+{
+    return error_response(id, ERR_INTERNAL, message)
+}
+
+fn capabilities() -> Json
+    ensures json.kind(result) == "object"
+{
+    let caps = json.object()
+    json.set(caps, "tools", json.object())
+    json.set(caps, "resources", json.object())
+    json.set(caps, "prompts", json.object())
+    return caps
+}
+
+fn server_info() -> Json
+    ensures json.get(result, "name").is_some()
+{
+    let info = json.object()
+    json.set_str(info, "name", SERVER_NAME)
+    json.set_str(info, "version", SERVER_VERSION)
+    return info
+}
+
+fn supported_protocol(requested: str) -> str {
+    if requested == "2024-11-05" || requested == "2025-03-26" ||
+        requested == "2025-06-18" {
+        return requested
+    }
+    return MCP_PROTOCOL_VERSION
+}
+
+fn initialize_result(requested_protocol: str) -> Json
+    ensures json.get(result, "protocolVersion").is_some()
+{
+    let out = json.object()
+    json.set_str(out, "protocolVersion", supported_protocol(requested_protocol))
+    json.set(out, "capabilities", capabilities())
+    json.set(out, "serverInfo", server_info())
+    json.set_str(out, "instructions",
+                 "Contract-verified workspace tools over stdio JSON-RPC 2.0.")
+    return out
+}
+
+fn empty_result() -> Json
+    ensures json.kind(result) == "object"
+{
+    return json.object()
+}
+
+test "json-rpc id values round-trip without type coercion" {
+    let line = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+    assert_eq(request_id(line), "1")
+    assert_eq(request_id(r#"{"id":"alpha","method":"x"}"#), "\"alpha\"")
+    assert_eq(request_id(r#"{"id":null}"#), "null")
+    assert_eq(request_id(r#"{"params":{"id":7},"id":8}"#), "8")
+}
+
+test "notifications are distinguished from requests" {
+    assert(notification(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+    assert(!notification(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+}
+
+test "initialize negotiates capabilities and server identity" {
+    let out = initialize_result("2025-03-26")
+    assert_eq(json.get(out, "protocolVersion").unwrap_or(""), "2025-03-26")
+    assert(json.get(out, "capabilities.tools").is_some())
+    assert(json.get(out, "capabilities.resources").is_some())
+    assert(json.get(out, "capabilities.prompts").is_some())
+    assert_eq(json.get(out, "serverInfo.name").unwrap_or(""), SERVER_NAME)
+}
+
+test "error responses preserve id and structured codes" {
+    let out = error_response("7", ERR_INVALID_PARAMS, "bad arguments")
+    assert(out.contains(r#""id":7"#))
+    assert(out.contains(r#""code":-32602"#))
+    assert(out.contains("bad arguments"))
+}

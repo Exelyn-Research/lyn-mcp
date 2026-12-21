@@ -1,0 +1,11 @@
+[package]
+name = "lyn_mcp"
+version = "0.1.0"
+authors = ["Exelyn-Research"]
+license = "Apache-2.0"
+
+[build]
+opt = "O2"
+cc = "cc"
+
+[dependencies]

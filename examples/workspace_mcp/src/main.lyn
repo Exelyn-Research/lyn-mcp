@@ -1,0 +1,12 @@
+// Lyn MCP workspace starter.
+// Copyright 2026 Exelyn-Research. Apache-2.0.
+
+import server
+
+fn main() -> int {
+    return run_stdio()
+}
+
+test "workspace tools are advertised" {
+    assert(json.get(tools_result(), "tools").is_some())
+}

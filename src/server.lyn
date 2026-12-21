@@ -1,0 +1,616 @@
+// Contract-verified MCP stdio server and workspace tools.
+// Copyright 2026 Exelyn-Research. Apache-2.0.
+
+import std.io
+import std.json
+import std.fs
+import std.process
+import protocol
+
+const MAX_RECURSION: int = 8
+const MAX_MATCHES: int = 200
+const MAX_RESOURCES: int = 400
+
+@link("c")
+extern "C" fn fflush(stream: ptr) -> int
+
+struct WorkspacePath {
+    rel: str
+    invariant safe_relative(rel)
+}
+
+fn safe_relative(rel: str) -> bool {
+    if rel.len() == 0 {
+        return true
+    }
+    if rel.starts_with("/") || rel.starts_with("\\") {
+        return false
+    }
+    if rel.contains("\\") || rel.contains("..") {
+        return false
+    }
+    return true
+}
+
+fn resolve_path(root: str, rel: str) -> str
+    requires root.len() > 0
+    requires safe_relative(rel)
+    ensures result.len() >= root.len()
+{
+    let _guard = WorkspacePath { rel: rel }
+    if rel.len() == 0 || rel == "." {
+        return root
+    }
+    return root + "/" + rel
+}
+
+fn workspace_root() -> str
+    ensures result.len() > 0
+{
+    match process.env("LYN_MCP_WORKSPACE") {
+        some(v) => {
+            if v.len() > 0 {
+                return v
+            }
+            return process.cwd()
+        }
+        none => return process.cwd()
+    }
+}
+
+fn join_rel(parent: str, child: str) -> str {
+    if parent.len() == 0 || parent == "." {
+        return child
+    }
+    return parent + "/" + child
+}
+
+fn skipped_name(name: str) -> bool {
+    return name == ".git" || name == "node_modules" || name == "target" ||
+        name == ".build" || name == "build" || name == "data" || name == ".cache"
+}
+
+fn string_schema(description: str) -> Json
+    ensures json.kind(result) == "object"
+{
+    let schema = json.object()
+    json.set_str(schema, "type", "string")
+    json.set_str(schema, "description", description)
+    return schema
+}
+
+fn tool_descriptor(name: str, description: str, schema: Json) -> Json
+    requires name.len() > 0
+    ensures json.get(result, "name").is_some()
+{
+    let tool = json.object()
+    json.set_str(tool, "name", name)
+    json.set_str(tool, "description", description)
+    json.set(tool, "inputSchema", schema)
+    return tool
+}
+
+fn tool_read_file_descriptor() -> Json {
+    return tool_descriptor(
+        "read_file",
+        "Read a UTF-8 file relative to the MCP workspace.",
+        json.parse_or(r#"{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path."}},"required":["path"]}"#,
+                      json.object()))
+}
+
+fn tool_list_dir_descriptor() -> Json {
+    return tool_descriptor(
+        "list_dir",
+        "List a directory relative to the MCP workspace.",
+        json.parse_or(r#"{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative directory path; defaults to root."}}}"#,
+                      json.object()))
+}
+
+fn tool_search_text_descriptor() -> Json {
+    return tool_descriptor(
+        "search_text",
+        "Search text files recursively in the MCP workspace.",
+        json.parse_or(r#"{"type":"object","properties":{"query":{"type":"string","description":"Literal text to search for."},"path":{"type":"string","description":"Optional workspace-relative directory."}},"required":["query"]}"#,
+                      json.object()))
+}
+
+fn tools_result() -> Json
+    ensures json.kind(result) == "object"
+{
+    let tools = json.list()
+    json.push(tools, tool_read_file_descriptor())
+    json.push(tools, tool_list_dir_descriptor())
+    json.push(tools, tool_search_text_descriptor())
+    let out = json.object()
+    json.set(out, "tools", tools)
+    return out
+}
+
+fn text_content(text: str) -> Json
+    ensures json.get(result, "type").is_some()
+{
+    let content = json.object()
+    json.set_str(content, "type", "text")
+    json.set_str(content, "text", text)
+    return content
+}
+
+fn tool_result(text: str, is_error: bool) -> Json
+    ensures json.kind(result) == "object"
+{
+    let content = json.list()
+    json.push(content, text_content(text))
+    let out = json.object()
+    json.set(out, "content", content)
+    json.set_bool(out, "isError", is_error)
+    return out
+}
+
+fn tool_ok(text: str) -> Json {
+    return tool_result(text, false)
+}
+
+fn tool_err(message: str) -> Json
+    requires message.len() > 0
+{
+    return tool_result(message, true)
+}
+
+fn raw_string_arg(line: str, key: str) -> Option<str>
+    requires key.len() > 0
+{
+    let params = raw_field(line, "params", 1)
+    if params.len() == 0 {
+        return none()
+    }
+    let args = raw_field(params, "arguments", 1)
+    if args.len() == 0 {
+        return none()
+    }
+    let value = raw_field(args, key, 1)
+    if value.len() < 2 || !value.starts_with("\"") {
+        return none()
+    }
+    match json.decode(value) {
+        ok(v) => return some(json.str(v))
+        err(_) => return none()
+    }
+}
+
+fn raw_argument_present(line: str, key: str) -> bool
+    requires key.len() > 0
+{
+    let params = raw_field(line, "params", 1)
+    if params.len() == 0 {
+        return false
+    }
+    let args = raw_field(params, "arguments", 1)
+    if args.len() == 0 || !args.starts_with(r#"{"#) {
+        return false
+    }
+    return raw_field(args, key, 1).len() > 0
+}
+
+fn workspace_file(root: str, rel: str) -> Result<str>
+    requires root.len() > 0
+    requires safe_relative(rel)
+    ensures result.len() >= 0
+{
+    let path = resolve_path(root, rel)
+    return fs.read_text(path)
+}
+
+fn read_file_tool(root: str, rel: str) -> Json
+    requires root.len() > 0
+{
+    if !safe_relative(rel) {
+        return tool_err("path must stay inside the workspace")
+    }
+    if rel.len() == 0 || rel == "." {
+        return tool_err("path must name a file")
+    }
+    match workspace_file(root, rel) {
+        ok(text) => return tool_ok(text)
+        err(e) => return tool_err("cannot read " + rel + ": " + e)
+    }
+}
+
+fn list_dir_tool(root: str, rel: str) -> Json
+    requires root.len() > 0
+{
+    if !safe_relative(rel) {
+        return tool_err("path must stay inside the workspace")
+    }
+    let path = resolve_path(root, rel)
+    match fs.list(path) {
+        ok(entries) => return tool_ok(entries.join("\n"))
+        err(e) => return tool_err("cannot list " + rel + ": " + e)
+    }
+}
+
+fn search_file(root: str, rel: str, needle: str, out: Json) -> void
+    requires root.len() > 0
+    requires safe_relative(rel)
+    requires needle.len() > 0
+{
+    if json.len(out) >= MAX_MATCHES {
+        return
+    }
+    match workspace_file(root, rel) {
+        ok(text) => {
+            let lines = text.split("\n")
+            let mut i = 0
+            while i < lines.len() && json.len(out) < MAX_MATCHES {
+                if lines[i].contains(needle) {
+                    let hit = json.object()
+                    json.set_str(hit, "path", rel)
+                    json.set_int(hit, "line", i + 1)
+                    json.set_str(hit, "text", lines[i])
+                    json.push(out, hit)
+                }
+                i += 1
+            }
+        }
+        err(_) => {
+            return
+        }
+    }
+}
+
+fn search_dir(root: str, rel: str, needle: str, depth: int, out: Json) -> void
+    requires root.len() > 0
+    requires safe_relative(rel)
+    requires needle.len() > 0
+    ensures depth >= 0
+{
+    if depth > MAX_RECURSION || json.len(out) >= MAX_MATCHES {
+        return
+    }
+    let path = resolve_path(root, rel)
+    match fs.list(path) {
+        ok(entries) => {
+            for name in entries {
+                if skipped_name(name) {
+                    continue
+                }
+                let child_rel = join_rel(rel, name)
+                if !safe_relative(child_rel) {
+                    continue
+                }
+                let child_path = resolve_path(root, child_rel)
+                match fs.list(child_path) {
+                    ok(_) => {
+                        search_dir(root, child_rel, needle, depth + 1, out)
+                    }
+                    err(_) => {
+                        search_file(root, child_rel, needle, out)
+                    }
+                }
+            }
+        }
+        err(_) => {
+            return
+        }
+    }
+}
+
+fn search_text_tool(root: str, rel: str, needle: str) -> Json
+    requires root.len() > 0
+    requires needle.len() > 0
+{
+    if !safe_relative(rel) {
+        return tool_err("path must stay inside the workspace")
+    }
+    let hits = json.list()
+    search_dir(root, rel, needle, 0, hits)
+    return tool_ok(json.encode(hits))
+}
+
+fn resource_descriptor(rel: str) -> Json
+    requires safe_relative(rel)
+    requires rel.len() > 0
+{
+    let uri = "workspace://" + rel
+    let resource = json.object()
+    json.set_str(resource, "uri", uri)
+    json.set_str(resource, "name", rel)
+    json.set_str(resource, "description", "Workspace text file")
+    json.set_str(resource, "mimeType", "text/plain")
+    return resource
+}
+
+fn collect_resources(root: str, rel: str, depth: int, out: Json) -> void
+    requires root.len() > 0
+    requires safe_relative(rel)
+    ensures depth >= 0
+{
+    if depth > MAX_RECURSION || json.len(out) >= MAX_RESOURCES {
+        return
+    }
+    let path = resolve_path(root, rel)
+    match fs.list(path) {
+        ok(entries) => {
+            for name in entries {
+                if skipped_name(name) {
+                    continue
+                }
+                let child_rel = join_rel(rel, name)
+                if !safe_relative(child_rel) || child_rel.len() == 0 {
+                    continue
+                }
+                let child_path = resolve_path(root, child_rel)
+                match fs.list(child_path) {
+                    ok(_) => {
+                        collect_resources(root, child_rel, depth + 1, out)
+                    }
+                    err(_) => {
+                        json.push(out, resource_descriptor(child_rel))
+                    }
+                }
+            }
+        }
+        err(_) => {
+            return
+        }
+    }
+}
+
+fn resources_result(root: str) -> Json
+    requires root.len() > 0
+    ensures json.kind(result) == "object"
+{
+    let resources = json.list()
+    collect_resources(root, "", 0, resources)
+    let out = json.object()
+    json.set(out, "resources", resources)
+    return out
+}
+
+fn resource_rel(uri: str) -> Option<str> {
+    if !uri.starts_with("workspace://") {
+        return none()
+    }
+    let rel = uri.slice(12, uri.len())
+    if rel == "." {
+        return some("")
+    }
+    if !safe_relative(rel) {
+        return none()
+    }
+    return some(rel)
+}
+
+fn resource_read_result(root: str, uri: str) -> Json
+    requires root.len() > 0
+{
+    match resource_rel(uri) {
+        none => return tool_err("unsupported resource URI")
+        some(rel) => {
+            if rel.len() == 0 {
+                return tool_err("resource URI must name a file")
+            }
+            match workspace_file(root, rel) {
+                ok(text) => {
+                    let content = json.object()
+                    json.set_str(content, "uri", uri)
+                    json.set_str(content, "mimeType", "text/plain")
+                    json.set_str(content, "text", text)
+                    let contents = json.list()
+                    json.push(contents, content)
+                    let out = json.object()
+                    json.set(out, "contents", contents)
+                    return out
+                }
+                err(e) => return tool_err("cannot read resource: " + e)
+            }
+        }
+    }
+}
+
+fn execute_tool(root: str, name: str, line: str) -> Json
+    requires root.len() > 0
+    requires name.len() > 0
+    ensures json.kind(result) == "object"
+{
+    if name == "read_file" {
+        match raw_string_arg(line, "path") {
+            some(rel) => return read_file_tool(root, rel)
+            none => return tool_err("read_file requires a string path")
+        }
+    }
+    if name == "list_dir" {
+        let mut rel = ""
+        match raw_string_arg(line, "path") {
+            some(v) => { rel = v }
+            none => { rel = "" }
+        }
+        return list_dir_tool(root, rel)
+    }
+    if name == "search_text" {
+        let mut query = ""
+        match raw_string_arg(line, "query") {
+            some(v) => { query = v }
+            none => { return tool_err("search_text requires a string query") }
+        }
+        if query.len() == 0 {
+            return tool_err("search_text query must not be empty")
+        }
+        let mut rel = ""
+        match raw_string_arg(line, "path") {
+            some(v) => { rel = v }
+            none => { rel = "" }
+        }
+        return search_text_tool(root, rel, query)
+    }
+    return tool_err("unknown tool")
+}
+
+fn params_of(req: Json) -> Json
+    ensures json.kind(result) == "object"
+{
+    match json.get(req, "params") {
+        some(text) => return json.parse_or(text, json.object())
+        none => return json.object()
+    }
+}
+
+fn handle_request(line: str, req: Json, root: str) -> str
+    requires root.len() > 0
+{
+    let id = request_id(line)
+    let response_id = if id.len() == 0 { "null" } else { id }
+
+    if json.get(req, "jsonrpc").unwrap_or("") != JSONRPC_VERSION {
+        return invalid_request(response_id, "jsonrpc must be 2.0")
+    }
+    let method = json.get(req, "method").unwrap_or("")
+    if method.len() == 0 {
+        return invalid_request(response_id, "method is required")
+    }
+
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return ""
+    }
+    if id.len() == 0 {
+        return ""
+    }
+
+    if method == "initialize" {
+        let params = params_of(req)
+        let requested = json.get(params, "protocolVersion").unwrap_or("")
+        return result_response(id, initialize_result(requested))
+    }
+    if method == "ping" {
+        return result_response(id, empty_result())
+    }
+    if method == "tools/list" {
+        return result_response(id, tools_result())
+    }
+    if method == "tools/call" {
+        let params = params_of(req)
+        let name = json.get(params, "name").unwrap_or("")
+        if name.len() == 0 {
+            return invalid_params(id, "tools/call requires a tool name")
+        }
+        if name != "read_file" && name != "list_dir" && name != "search_text" {
+            return invalid_params(id, "unknown tool: " + name)
+        }
+        if name == "read_file" && raw_string_arg(line, "path").is_none() {
+            return invalid_params(id, "read_file requires a string path")
+        }
+        if name == "list_dir" && raw_argument_present(line, "path") &&
+            raw_string_arg(line, "path").is_none() {
+            return invalid_params(id, "list_dir path must be a string")
+        }
+        if name == "search_text" {
+            match raw_string_arg(line, "query") {
+                none => return invalid_params(id, "search_text requires a string query")
+                some(query) => {
+                    if query.len() == 0 {
+                        return invalid_params(id, "search_text query must not be empty")
+                    }
+                }
+            }
+            if raw_argument_present(line, "path") &&
+                raw_string_arg(line, "path").is_none() {
+                return invalid_params(id, "search_text path must be a string")
+            }
+        }
+        return result_response(id, execute_tool(root, name, line))
+    }
+    if method == "resources/list" {
+        return result_response(id, resources_result(root))
+    }
+    if method == "resources/read" {
+        let params = params_of(req)
+        let uri = json.get(params, "uri").unwrap_or("")
+        if uri.len() == 0 {
+            return invalid_params(id, "resources/read requires a uri")
+        }
+        match resource_rel(uri) {
+            none => return invalid_params(id, "invalid resource uri")
+            some(rel) => {
+                if !safe_relative(rel) {
+                    return invalid_params(id, "resource uri escapes the workspace")
+                }
+                let result = resource_read_result(root, uri)
+                if json.get_bool(result, "isError").unwrap_or(false) {
+                    return invalid_params(id, "resource not readable: " + uri)
+                }
+                return result_response(id, result)
+            }
+        }
+    }
+    if method == "prompts/list" {
+        let prompts = json.list()
+        let out = json.object()
+        json.set(out, "prompts", prompts)
+        return result_response(id, out)
+    }
+    if method == "resources/templates/list" {
+        let templates = json.list()
+        let out = json.object()
+        json.set(out, "resourceTemplates", templates)
+        return result_response(id, out)
+    }
+    return method_not_found(id, method)
+}
+
+fn handle_line(line: str, root: str) -> str
+    requires root.len() > 0
+{
+    match json.decode(line) {
+        ok(req) => {
+            if json.kind(req) != "object" {
+                let id = request_id(line)
+                return invalid_request(if id.len() == 0 { "null" } else { id },
+                                       "request must be a JSON object")
+            }
+            return handle_request(line, req, root)
+        }
+        err(e) => return parse_error("invalid JSON: " + e)
+    }
+}
+
+fn run_stdio() -> int
+    ensures result >= 0
+{
+    let root = workspace_root()
+    while true {
+        match io.read_line() {
+            none => break
+            some(line) => {
+                if line.len() > 0 {
+                    let response = handle_line(line, root)
+                    if response.len() > 0 {
+                        io.println(response)
+                        fflush(null)
+                    }
+                }
+            }
+        }
+    }
+    return 0
+}
+
+test "path guard rejects traversal and absolute paths" {
+    assert(safe_relative("src/main.lyn"))
+    assert(safe_relative(""))
+    assert(!safe_relative("../etc/passwd"))
+    assert(!safe_relative("/etc/passwd"))
+    assert(!safe_relative("src\\..\\main.lyn"))
+    assert(!safe_relative("a/../../b"))
+}
+
+test "workspace tools advertise strict input schemas" {
+    let out = tools_result()
+    let tools = json.get_list(out, "tools")
+    assert_eq(tools.len(), 3)
+    assert(json.get(tools[0], "inputSchema.required").is_some())
+}
+
+test "resource URIs cannot escape the workspace" {
+    assert(resource_rel("workspace://README.md").is_some())
+    assert(resource_rel("workspace://../README.md").is_none())
+    assert(resource_rel("file:///etc/passwd").is_none())
+}

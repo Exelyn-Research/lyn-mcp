@@ -1,0 +1,4 @@
+*.lyn text eol=lf diff=lyn
+*.toml text eol=lf
+*.md text eol=lf
+*.py text eol=lf
