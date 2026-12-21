@@ -5,7 +5,7 @@ import std.json
 
 const JSONRPC_VERSION: str = "2.0"
 const MCP_PROTOCOL_VERSION: str = "2024-11-05"
-const SERVER_NAME: str = "lyn_mcp"
+const SERVER_NAME: str = "lyn-mcp"
 const SERVER_VERSION: str = "0.1.0"
 
 const ERR_PARSE: int = -32700

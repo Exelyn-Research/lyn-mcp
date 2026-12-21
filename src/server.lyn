@@ -70,15 +70,6 @@ fn skipped_name(name: str) -> bool {
         name == ".build" || name == "build" || name == "data" || name == ".cache"
 }
 
-fn string_schema(description: str) -> Json
-    ensures json.kind(result) == "object"
-{
-    let schema = json.object()
-    json.set_str(schema, "type", "string")
-    json.set_str(schema, "description", description)
-    return schema
-}
-
 fn tool_descriptor(name: str, description: str, schema: Json) -> Json
     requires name.len() > 0
     ensures json.get(result, "name").is_some()

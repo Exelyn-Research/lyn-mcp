@@ -135,7 +135,7 @@ def run():
             result = init["result"]
             check(result["protocolVersion"] == "2024-11-05",
                   "protocol version mismatch: %r" % result)
-            check(result["serverInfo"]["name"] == "lyn_mcp",
+            check(result["serverInfo"]["name"] == "lyn-mcp",
                   "server name mismatch: %r" % result)
             check(result["serverInfo"]["version"] == "0.1.0",
                   "server version mismatch: %r" % result)
