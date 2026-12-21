@@ -1,0 +1,53 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lyn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/lyn-dist
+          gh release download --repo Exelyn-Research/lyn-lang \
+            --pattern lyn-linux-x86_64.tar.gz --dir /tmp/lyn-dist
+          tar -xzf /tmp/lyn-dist/lyn-linux-x86_64.tar.gz -C /tmp/lyn-dist
+          sudo mkdir -p /usr/local/share/lyn
+          sudo cp /tmp/lyn-dist/lyn-linux-x86_64/bin/lyn /usr/local/bin/lyn
+          sudo cp -R /tmp/lyn-dist/lyn-linux-x86_64/share/lyn/. /usr/local/share/lyn/
+          lyn doctor
+
+      - name: Verify and test
+        run: |
+          lyn verify src/
+          lyn test src/ --asan
+          mkdir -p build
+          lyn build examples/workspace_mcp/src/main.lyn -o build/workspace_mcp --release
+          python3 tests/mcp_stdio_test.py
+
+      - name: Package starter source
+        run: |
+          set -euo pipefail
+          stage="lyn-mcp-${GITHUB_REF_NAME#v}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -R src examples tests README.md AGENTS.md LICENSE lyn.toml "$stage"/
+          tar -czf "$stage.tar.gz" "$stage"
+          sha256sum "$stage.tar.gz" > "$stage.tar.gz.sha256"
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" ./*.tar.gz ./*.sha256 --generate-notes

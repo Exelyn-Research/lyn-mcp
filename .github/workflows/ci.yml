@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lyn ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lyn
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=lyn-linux-x86_64.tar.gz
+          stage=lyn-linux-x86_64
+          mkdir -p /tmp/lyn-dist
+          gh release download --repo Exelyn-Research/lyn-lang \
+            --pattern "$asset" --dir /tmp/lyn-dist
+          tar -xzf "/tmp/lyn-dist/$asset" -C /tmp/lyn-dist
+          sudo mkdir -p /usr/local/share/lyn
+          sudo cp "/tmp/lyn-dist/$stage/bin/lyn" /usr/local/bin/lyn
+          sudo cp -R "/tmp/lyn-dist/$stage/share/lyn/." /usr/local/share/lyn/
+          lyn doctor
+          lyn version
+
+      - name: Verify source
+        run: lyn verify src/
+
+      - name: Run inline tests under AddressSanitizer
+        run: lyn test src/ --asan
+
+      - name: Build release starter
+        run: |
+          mkdir -p build
+          lyn build examples/workspace_mcp/src/main.lyn -o build/workspace_mcp --release
+
+      - name: End-to-end MCP stdio tests
+        run: python3 tests/mcp_stdio_test.py
