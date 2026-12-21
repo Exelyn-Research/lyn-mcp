@@ -182,6 +182,20 @@ fn raw_argument_present(line: str, key: str) -> bool
     return raw_field(args, key, 1).len() > 0
 }
 
+fn raw_params_valid(line: str) -> bool {
+    let params = raw_field(line, "params", 1)
+    return params.len() == 0 || params.starts_with(r#"{"#)
+}
+
+fn raw_arguments_valid(line: str) -> bool {
+    let params = raw_field(line, "params", 1)
+    if params.len() == 0 {
+        return true
+    }
+    let args = raw_field(params, "arguments", 1)
+    return args.len() == 0 || args.starts_with(r#"{"#)
+}
+
 fn workspace_file(root: str, rel: str) -> Result<str>
     requires root.len() > 0
     requires safe_relative(rel)
@@ -465,6 +479,9 @@ fn handle_request(line: str, req: Json, root: str) -> str
     if id.len() == 0 {
         return ""
     }
+    if !raw_params_valid(line) {
+        return invalid_params(id, "params must be a JSON object")
+    }
 
     if method == "initialize" {
         let params = params_of(req)
@@ -485,6 +502,9 @@ fn handle_request(line: str, req: Json, root: str) -> str
         }
         if name != "read_file" && name != "list_dir" && name != "search_text" {
             return invalid_params(id, "unknown tool: " + name)
+        }
+        if !raw_arguments_valid(line) {
+            return invalid_params(id, "arguments must be a JSON object")
         }
         if name == "read_file" && raw_string_arg(line, "path").is_none() {
             return invalid_params(id, "read_file requires a string path")

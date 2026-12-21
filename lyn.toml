@@ -1,5 +1,5 @@
 [package]
-name = "lyn_mcp"
+name = "lyn-mcp"
 version = "0.1.0"
 authors = ["Exelyn-Research"]
 license = "Apache-2.0"

@@ -207,6 +207,15 @@ def run():
             check(unknown_tool["error"]["code"] == -32602,
                   "unknown tool must return -32602: %r" % unknown_tool)
 
+            malformed_args = request(server, 18, "tools/call", {
+                "name": "list_dir", "arguments": []})
+            check(malformed_args["error"]["code"] == -32602,
+                  "non-object arguments must return -32602: %r" % malformed_args)
+
+            malformed_params = request(server, 19, "tools/list", [])
+            check(malformed_params["error"]["code"] == -32602,
+                  "non-object params must return -32602: %r" % malformed_params)
+
             resources = request(server, 11, "resources/list")
             uris = [item["uri"] for item in resources["result"]["resources"]]
             check("workspace://README.md" in uris,
